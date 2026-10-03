@@ -1,5 +1,10 @@
 **LoginPhaseProxy** is a somewhat "*simple*" Velocity Plugin that allows you to proxy the LoginPluginMessagePacket from backend server to the player and LoginPluginResponsePacket from the player to the backend server. This is useful for modded backend servers that rely on Login Plugin Message communication to work, such as [AutoModpack](https://github.com/Skidamek/AutoModpack).
 
+<p align="center">
+    <a href="https://github.com/caiostoduto/LoginPhaseProxy/releases"><img src="https://img.shields.io/github/downloads/caiostoduto/LoginPhaseProxy/total?logo=github&label=&style=flat&color=242629" alt="GitHub Total Downloads"></a>
+    <a href="https://modrinth.com/mod/loginphaseproxy"><img src="https://img.shields.io/modrinth/dt/7wsZKGbN?logo=modrinth&label=&style=flat&color=242629" alt="Modrinth Downloads"></a>
+</p>
+
 ## 🔁 When to use
 
 | Author(s)                               | Mod                                                                            |
