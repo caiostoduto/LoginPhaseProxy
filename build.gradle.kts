@@ -35,8 +35,8 @@ repositories {
     }
 }
 
-val pinnedVelocityVersion = "3.5.0-SNAPSHOT"
-val pinnedVelocityBuild = 593
+val pinnedVelocityVersion = "4.3.1"
+val pinnedVelocityBuild = 45
 
 val downloadVelocityBuild = tasks.register<DownloadVelocityBuild>("downloadVelocityBuild") {
     velocityVersion.set(pinnedVelocityVersion)
@@ -72,8 +72,14 @@ dependencies {
     testImplementation(files(downloadVelocityBuild.flatMap { it.outputFile }))
 }
 
+// Velocity 4 ships Java 25 classes; emit Java 21 bytecode so Velocity 3.5 still loads the plugin.
 java {
-    toolchain.languageVersion = JavaLanguageVersion.of(21)
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+    disableAutoTargetJvm()
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.release = 21
 }
 
 tasks {
