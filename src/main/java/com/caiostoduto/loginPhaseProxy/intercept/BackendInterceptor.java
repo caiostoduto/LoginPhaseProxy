@@ -1,14 +1,16 @@
 package com.caiostoduto.loginPhaseProxy.intercept;
 
-import com.caiostoduto.loginPhaseProxy.utils.ProxyLoginSession;
+import com.velocitypowered.proxy.connection.MinecraftConnection;
+import com.velocitypowered.proxy.connection.backend.VelocityServerConnection;
+import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
 import com.velocitypowered.proxy.protocol.packet.*;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.util.ReferenceCountUtil;
 
-import java.nio.channels.ClosedChannelException;
-import java.util.UUID;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static com.caiostoduto.loginPhaseProxy.Constants.logger;
 import static com.caiostoduto.loginPhaseProxy.protocol.LoginPluginOwnership.isAmbassadorOwned;
@@ -16,7 +18,9 @@ import static com.caiostoduto.loginPhaseProxy.protocol.LoginPluginOwnership.isVe
 
 public class BackendInterceptor extends ChannelDuplexHandler {
 
-    private ProxyLoginSession session;
+    /** The player's login, when it was held for this backend login. Read on the backend's event loop only. */
+    private FrontendInterceptor frontend;
+    private final Set<Integer> outstandingLoginPluginMessageIds = ConcurrentHashMap.newKeySet();
     private ChannelHandlerContext ctx;
 
     // -------------------------------------------------------------------------
@@ -57,17 +61,18 @@ public class BackendInterceptor extends ChannelDuplexHandler {
                     break; // Continue packet in pipeline
                 }
 
-                if (session == null || session.frontendBridge == null) {
-                    logger.warn("[B][S->V][pass] LoginPluginMessage id={} channel={} reason=no-frontend-session",
+                FrontendInterceptor frontend = this.frontend;
+                if (frontend == null || !frontend.acceptsLoginPluginMessages()) {
+                    logger.debug("[B][S->V][pass] LoginPluginMessage id={} channel={} reason=client-not-in-login",
                             packet.getId(), packet.getChannel());
                     break; // Continue packet in pipeline
                 }
 
-                // Send to the player via the frontend bridge.
-                session.trackLoginPluginMessage(packet);
+                // Send to the player through its login.
+                outstandingLoginPluginMessageIds.add(packet.getId());
                 logger.debug("[B][S->F][relay] LoginPluginMessage id={} channel={}",
                         packet.getId(), packet.getChannel());
-                session.frontendBridge.writeLoginPluginMessage(packet);
+                frontend.writeLoginPluginMessage(packet);
                 ReferenceCountUtil.release(msg); // Release the original
                 return; // Drop packet
             }
@@ -91,8 +96,8 @@ public class BackendInterceptor extends ChannelDuplexHandler {
 
         switch (msg) {
             case ServerLoginPacket packet -> {
-                // Velocity is sending the login handshake to the backend — link the session now
-                linkProxyLoginSession(packet);
+                // Velocity is sending the login handshake to the backend, so link the player's login now
+                linkFrontend(packet);
             }
             default -> {}
         }
@@ -142,6 +147,10 @@ public class BackendInterceptor extends ChannelDuplexHandler {
         });
     }
 
+    boolean consumeLoginPluginMessageId(int id) {
+        return outstandingLoginPluginMessageIds.remove(id);
+    }
+
     // -------------------------------------------------------------------------
     // Private helpers
     // -------------------------------------------------------------------------
@@ -150,16 +159,19 @@ public class BackendInterceptor extends ChannelDuplexHandler {
      * Continue the flow by flushing the buffer from FrontendInterceptor and removing this from the pipeline.
      */
     private void completeBackendLogin(ChannelHandlerContext ctx) {
-        ProxyLoginSession currentSession = session;
+        FrontendInterceptor current = frontend;
 
-        if (currentSession == null || currentSession.frontendBridge == null) {
-            logger.warn("[B][S->V][complete] backend login complete, but frontend session is missing; cannot flush");
+        if (current == null) {
+            // A server switch, or a login no frontend held: nothing waits on this backend.
+            logger.debug("[B][S->V][complete] backend login complete without a held frontend login");
+        } else if (!current.open()) {
+            logger.warn("[B][S->V][complete] backend login complete, but the frontend login is gone; cannot flush");
         } else {
-            if (currentSession.hasOutstandingLoginPluginMessageIds()) {
+            if (!outstandingLoginPluginMessageIds.isEmpty()) {
                 logger.warn("[B][S->V][complete] backend login complete with unanswered LoginPluginMessage ids {}; flushing anyway",
-                        currentSession.outstandingLoginPluginMessageIds());
+                        Set.copyOf(outstandingLoginPluginMessageIds));
             }
-            currentSession.frontendBridge.backendLoginComplete();
+            current.backendLoginComplete();
         }
 
         ctx.executor().execute(() -> {
@@ -168,23 +180,30 @@ public class BackendInterceptor extends ChannelDuplexHandler {
             }
             ctx.flush();
 
-            if (currentSession != null) {
-                currentSession.unlink();
+            if (current != null) {
+                current.unlink(this);
             }
         });
     }
 
     /**
-     * Looks up the session created by FrontendInterceptor and links this backend to it.
+     * Finds the player's login in the player's own pipeline and links this backend to it.
      */
-    private void linkProxyLoginSession(ServerLoginPacket loginPacket) {
-        UUID playerUUID = loginPacket.getHolderUuid();
-        session = ProxyLoginSession.link(playerUUID, this);
+    private void linkFrontend(ServerLoginPacket loginPacket) {
+        ConnectedPlayer player = ctx.pipeline().get(MinecraftConnection.class) instanceof MinecraftConnection connection
+                && connection.getAssociation() instanceof VelocityServerConnection server
+                ? server.getPlayer()
+                : null;
+        FrontendInterceptor held = player == null
+                ? null
+                : player.getConnection().getChannel().pipeline().get(FrontendInterceptor.class);
 
-        if (session == null) {
-            logger.warn("[B][V->S][link] no frontend session found for uuid={}", playerUUID);
-        } else {
-            logger.debug("[B][V->S][link] linked backend session uuid={}", playerUUID);
+        if (held == null || !held.link(this)) {
+            logger.debug("[B][V->S][link] no held frontend login for username={}; its login queries go to Velocity",
+                    player == null ? loginPacket.getUsername() : player.getUsername());
+            return;
         }
+        frontend = held;
+        logger.debug("[B][V->S][link] linked backend login username={}", player.getUsername());
     }
 }

@@ -1,19 +1,19 @@
 package com.caiostoduto.loginPhaseProxy.intercept;
 
-import com.caiostoduto.loginPhaseProxy.utils.ProxyLoginSession;
-import com.velocitypowered.api.network.ProtocolVersion;
+import com.velocitypowered.proxy.protocol.packet.LoginPluginMessagePacket;
+import com.velocitypowered.proxy.protocol.packet.LoginPluginResponsePacket;
+import com.velocitypowered.proxy.protocol.packet.ServerLoginSuccessPacket;
+import com.velocitypowered.proxy.protocol.packet.SetCompressionPacket;
 import com.velocitypowered.proxy.connection.MinecraftConnection;
 import com.velocitypowered.proxy.protocol.StateRegistry;
-import com.velocitypowered.proxy.protocol.packet.*;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.util.ReferenceCountUtil;
-import net.kyori.adventure.text.Component;
 import org.adde0109.ambassador.forge.ForgeConstants;
 
 import java.nio.channels.ClosedChannelException;
-import java.util.UUID;
 
 import static com.caiostoduto.loginPhaseProxy.Constants.logger;
 
@@ -21,9 +21,11 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
 
     private final FrontendLoginGate loginGate = new FrontendLoginGate(this);
 
-    private UUID playerUUID;
-    private ProxyLoginSession session;
     private ChannelHandlerContext ctx;
+    private volatile boolean open;
+    private volatile BackendInterceptor backend;
+    // Ambassador holds a Forge client's login success until the backend's Forge handshake ends; other backend queries go out beside its own.
+    private volatile boolean ambassadorLogin;
 
     // -------------------------------------------------------------------------
     // Handler lifecycle
@@ -48,161 +50,125 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
     }
 
     // -------------------------------------------------------------------------
-    // [C -> V]  inbound (client → Velocity)
-    // -------------------------------------------------------------------------
-
-    @Override
-    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        logger.debug("[F][C->V] {}", msg.getClass().getName());
-
-        switch (msg) {
-            case HandshakePacket packet -> {
-                // Get the client's protocol version for encoding messages later
-                loginGate.setClientProtocolVersion(packet.getProtocolVersion());
-            }
-            case LoginPluginResponsePacket packet -> {
-                if (loginGate.waitingLoginAcknowledgedPacket()) {
-                    logger.debug("[F][C->V][pass] LoginPluginResponse id={} reason=waiting-login-acknowledged",
-                            packet.getId());
-                    break; // Continue packet in pipeline
-                }
-
-                if (session == null || !session.isBackendLinked() || session.backendBridge == null) {
-                    logger.debug("[F][C->V][pass] LoginPluginResponse id={} reason=no-linked-backend",
-                            packet.getId());
-                    break; // Continue packet in pipeline
-                }
-
-                if (!session.consumeLoginPluginResponse(packet)) {
-                    logger.debug("[F][C->V][pass] LoginPluginResponse id={} reason=untracked",
-                            packet.getId());
-                    break; // Continue packet in pipeline
-                }
-
-                // Send to the Backend Server via BackendInterceptor
-                logger.debug("[F][C->B][relay] LoginPluginResponse id={} success={}",
-                        packet.getId(), packet.isSuccess());
-                session.backendBridge.writeLoginPluginResponse((LoginPluginResponsePacket) msg);
-                ReferenceCountUtil.release(msg); // Release original message
-
-                return; // Drop packet
-            }
-            case LoginAcknowledgedPacket ignored -> {
-                if (!loginGate.waitingLoginAcknowledgedPacket()) {
-                    logger.debug("[F][C->V][pass] LoginAcknowledgedPacket reason=no-waiting-login-acknowledged");
-                    break; // REVIEW: Continue packet in pipeline
-                }
-
-                // Finish the setup (undo changes and flush buffer)
-                loginGate.finishFrontendLogin(ctx);
-                ReferenceCountUtil.release(msg); // Release original message
-
-                // Drop packet, we already sent a synthetic LoginAcknowledgedPacket
-                return;
-            }
-            default -> {}
-        }
-
-        super.channelRead(ctx, msg);
-    }
-
-    // -------------------------------------------------------------------------
     // [V -> C]  outbound (Velocity → client)
     // -------------------------------------------------------------------------
 
     @Override
     public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
-        logger.debug("[F][V->C] {} ({})", msg, ctx.pipeline().names());
+        logger.debug("[F][V->C] {}", msg);
 
-        switch (msg) {
-            case SetCompressionPacket ignored -> {
-                if (loginGate.waitingLoginAcknowledgedPacket()) {
-                    logger.debug("[F][C->V][pass] SetCompressionPacket reason=waiting-login-acknowledged");
-                    break; // Continue packet in pipeline
-                }
-
-                if (isAmbassadorLoginOwner(ctx)) {
-                    logger.debug("[F][V->C][pass] SetCompressionPacket owner=ambassador");
-                    break; // Continue packet in pipeline
-                }
-
-                // Add packet to buffer
-                logger.debug("[F][V->C][buffer] SetCompressionPacket");
-                loginGate.buffer(msg, promise);
-                return; // Drop packet
+        if (msg instanceof SetCompressionPacket packet) {
+            loginGate.compression(packet.getThreshold());
+        }
+        if (msg instanceof ServerLoginSuccessPacket packet && loginGate.early()) {
+            open = true;
+            if (isAmbassadorLoginOwner(ctx)) {
+                ambassadorLogin = true;
+                logger.debug("[F][V->C][pass] ServerLoginSuccessPacket uuid={} owner=ambassador", packet.getUuid());
+            } else {
+                logger.debug("[F][V->C][hold] ServerLoginSuccessPacket uuid={}", packet.getUuid());
+                loginGate.hold(packet, promise);
+                return;
             }
-            case ServerLoginSuccessPacket serverLoginSuccessPacket -> {
-                if (loginGate.waitingLoginAcknowledgedPacket()) {
-                    logger.debug("[F][C->V][pass] ServerLoginSuccessPacket reason=waiting-login-acknowledged");
-                    break; // Continue packet in pipeline
-                }
-
-                createEntryProxyLoginSession(serverLoginSuccessPacket);
-
-                if (isAmbassadorLoginOwner(ctx)) {
-                    logger.debug("[F][V->C][pass] ServerLoginSuccessPacket uuid={} owner=ambassador",
-                            serverLoginSuccessPacket.getUuid());
-                    break; // Continue packet in pipeline
-                }
-
-                loginGate.preparePipeline(ctx);
-
-                // Add packet to buffer
-                logger.debug("[F][V->C][buffer] ServerLoginSuccessPacket uuid={}",
-                        serverLoginSuccessPacket.getUuid());
-                loginGate.buffer(msg, promise);
-                return; // Drop packet
-            }
-            case LoginPluginMessagePacket ignored -> {
-                // Send packet (Probably Ambassador)
-            }
-            case DisconnectPacket disconnect -> {
-                // The client may already be in CONFIG when a LOGIN DisconnectPacket is sent.
-                // Re-frame it as CONFIG to avoid 0x00 being interpreted as cookie_request.
-                if (loginGate.clientAcknowledged()) {
-                    MinecraftConnection mc = ctx.pipeline().get(MinecraftConnection.class);
-
-                    if (mc != null && mc.getState() == StateRegistry.LOGIN) {
-                        Component reason = disconnect.getReason().getComponent();
-                        ProtocolVersion version = loginGate.getClientProtocolVersion();
-
-                        // Encoder reads connection state to choose the packet id — flip first.
-                        mc.setState(StateRegistry.CONFIG);
-
-                        logger.debug("[F][V->C][fix] re-framed Disconnect LOGIN->CONFIG: {}", reason);
-                        ReferenceCountUtil.release(msg);
-                        msg = DisconnectPacket.create(reason, version, StateRegistry.CONFIG);
-                    }
-                }
-                // Already correct phase (or client never acked) - pass through untouched.
-            }
-            default -> {
-                if (loginGate.waitingLoginAcknowledgedPacket()) {
-                    // Add packet to buffer
-                    logger.debug("[F][V->C][buffer] {} reason=waiting-login-ack", msg.getClass().getSimpleName());
-                    loginGate.buffer(msg, promise);
-                    return; // Drop packet
-                }
-            }
+        } else if (loginGate.write(msg, promise)) {
+            return;
         }
 
         super.write(ctx, msg, promise);
     }
 
     // -------------------------------------------------------------------------
-    // Public API used by BackendInterceptor
+    // [C -> V]  the client's login packets, read by ClientLoginDecoder
     // -------------------------------------------------------------------------
 
-    /**
-     * Flushes all buffered packets to the client channel in the correct order and post-handshake logic
-     */
-    public void backendLoginComplete() {
-        loginGate.flushAfterBackendLogin();
+    /** Under Ambassador, Velocity's decoder reads the client's answers; the ones to relayed queries go to the backend. */
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        if (ambassadorLogin && msg instanceof LoginPluginResponsePacket response && clientLoginPluginResponse(response)) {
+            ReferenceCountUtil.release(response);
+            return;
+        }
+        super.channelRead(ctx, msg);
+    }
+
+    boolean clientAcknowledged() {
+        return loginGate.acknowledged();
     }
 
     /**
-     * Writes a packet directly to the client channel.
-     * Uses ctx.writeAndFlush so the full outbound pipeline (encryption, etc.) is applied.
+     * Relays the client's answer to a backend login query.
+     *
+     * @return true when the answer was to a relayed query and went to the backend
+     */
+    boolean clientLoginPluginResponse(LoginPluginResponsePacket packet) {
+        BackendInterceptor current = backend;
+        if (current == null || !current.consumeLoginPluginMessageId(packet.getId())) {
+            logger.debug("[F][C->V][untracked] LoginPluginResponse id={}", packet.getId());
+            return false;
+        }
+        logger.debug("[F][C->B][relay] LoginPluginResponse id={} success={}", packet.getId(), packet.isSuccess());
+        current.writeLoginPluginResponse(packet);
+        return true;
+    }
+
+
+    // Safe from any thread.
+    public boolean acceptsLoginPluginMessages() {
+        return open && (loginGate.holding() || ambassadorLogin);
+    }
+
+    // False when Velocity has not sent this login's success yet, or the client left.
+    boolean link(BackendInterceptor backend) {
+        if (!open) {
+            return false;
+        }
+        this.backend = backend;
+        backendLinked();
+        return true;
+    }
+
+    /** The backend login completed, so the client's answers go to Velocity again. */
+    void unlink(BackendInterceptor backend) {
+        if (this.backend == backend) {
+            this.backend = null;
+        }
+    }
+
+    // Safe from any thread.
+    boolean open() {
+        return open;
+    }
+
+    /**
+     * Tells the gate a backend login for this player started.
+     */
+    public void backendLinked() {
+        if (ctx != null) {
+            ctx.executor().execute(loginGate::backendLinked);
+        }
+    }
+
+    /**
+     * Sends the held login success to the client now that the backend finished its login.
+     */
+    public void backendLoginComplete() {
+        if (ctx == null) {
+            return;
+        }
+        ctx.executor().execute(() -> {
+            if (ambassadorLogin) {
+                // Ambassador sends the login success itself once the backend's Forge handshake is done.
+                ambassadorLogin = false;
+                removeSelf();
+            } else {
+                loginGate.release();
+            }
+        });
+    }
+
+    /**
+     * Relays a backend login query to the client. If the client already left its login phase, the
+     * backend gets a "not understood" answer instead.
      */
     public void writeLoginPluginMessage(LoginPluginMessagePacket packet) {
         logger.debug("[B->F][relay] LoginPluginMessage id={} channel={}", packet.getId(), packet.getChannel());
@@ -222,9 +188,13 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
         ctx.executor().execute(() -> {
             if (!ctx.channel().isActive()) {
                 logger.warn("[F][B->C][fail] LoginPluginMessage id={} channel={} reason=channel-inactive",
-                        packet.getId(), packet.getChannel(), new ClosedChannelException());
-
+                        copiedPacket.getId(), copiedPacket.getChannel(), new ClosedChannelException());
                 ReferenceCountUtil.release(copiedPacket);
+                return;
+            }
+
+            if (!loginGate.holding() && !(ambassadorLogin && clientInLogin())) {
+                refuse(copiedPacket);
                 return;
             }
 
@@ -232,10 +202,15 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
                 if (!future.isSuccess()) {
                     logger.warn("[F][B->C][fail] LoginPluginMessage id={} channel={} reason=write-failed",
                             copiedPacket.getId(), copiedPacket.getChannel(), future.cause());
-                    ReferenceCountUtil.release(copiedPacket);
                 }
             });
         });
+    }
+
+    void removeSelf() {
+        if (ctx != null && ctx.pipeline().context(this) != null) {
+            ctx.pipeline().remove(this);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -243,27 +218,28 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
     // -------------------------------------------------------------------------
 
     /**
-     * Cleans up session state and releases any buffered packets.
-     * <p>
-     * Safe to call multiple times (playerUUID null-check guards re-entrancy).
+     * Unlinks the backend login and releases any buffered packets. Safe to call more than once.
      */
     private void cleanup() {
-        if (playerUUID != null && session != null) {
-            session.close();
-            playerUUID = null;
-        }
-
+        open = false;
+        backend = null;
         loginGate.cleanup();
     }
 
-    /**
-     * Create a new entry into the ProxyLoginSession.sessions based on the playerUUID to establish connection with
-     *  BackendInterceptor later.
-     */
-    private void createEntryProxyLoginSession(ServerLoginSuccessPacket serverLoginSuccessPacket) {
-        playerUUID = serverLoginSuccessPacket.getUuid();
-        session = ProxyLoginSession.open(playerUUID, this);
-        logger.debug("[F][session] opened frontend session uuid={}", playerUUID);
+    private void refuse(LoginPluginMessagePacket packet) {
+        logger.debug("[F][B->C][refuse] LoginPluginMessage id={} channel={} reason=client-left-login",
+                packet.getId(), packet.getChannel());
+        BackendInterceptor current = backend;
+        if (current != null && current.consumeLoginPluginMessageId(packet.getId())) {
+            current.writeLoginPluginResponse(new LoginPluginResponsePacket(packet.getId(), false, Unpooled.EMPTY_BUFFER));
+        }
+        ReferenceCountUtil.release(packet);
+    }
+
+    /** Ambassador keeps the connection in its LOGIN state while it holds the login success. */
+    private boolean clientInLogin() {
+        MinecraftConnection connection = ctx.pipeline().get(MinecraftConnection.class);
+        return connection != null && connection.getState() == StateRegistry.LOGIN;
     }
 
     private boolean isAmbassadorLoginOwner(ChannelHandlerContext ctx) {
