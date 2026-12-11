@@ -5,9 +5,9 @@ import com.caiostoduto.loginPhaseProxy.intercept.FrontendInterceptor;
 import com.velocitypowered.proxy.protocol.packet.LoginPluginMessagePacket;
 import com.velocitypowered.proxy.protocol.packet.LoginPluginResponsePacket;
 
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -15,18 +15,23 @@ import java.util.concurrent.atomic.AtomicReference;
 public class ProxyLoginSession {
 
     // ConcurrentHashMap to prevent data races from frontend/backend event loops
-    private static final ConcurrentMap<UUID, ProxyLoginSession> sessions = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<String, ProxyLoginSession> sessions = new ConcurrentHashMap<>();
 
     // Volatile so cross-thread reads always see the latest write
     public volatile FrontendInterceptor frontendBridge;
     public volatile BackendInterceptor backendBridge;
 
-    private final UUID playerUUID;
+    private final String key;
     private final AtomicReference<State> state = new AtomicReference<>(State.FRONTEND_OPEN);
     private final Set<Integer> outstandingLoginPluginMessageIds = ConcurrentHashMap.newKeySet();
 
-    private ProxyLoginSession(UUID playerUUID) {
-        this.playerUUID = Objects.requireNonNull(playerUUID, "playerUUID");
+    private ProxyLoginSession(String key) {
+        this.key = key;
+    }
+
+    /** Both ends know the player by name: Velocity sends the same name to the client and to the backend, while the UUIDs can differ. */
+    private static String key(String username) {
+        return Objects.requireNonNull(username, "username").toLowerCase(Locale.ROOT);
     }
 
     public enum State {
@@ -41,14 +46,14 @@ public class ProxyLoginSession {
      * Called by FrontendInterceptor once it sees ServerLoginSuccess.
      * Creates the session and registers it so the backend can link to it.
      */
-    public static ProxyLoginSession open(UUID playerUUID, FrontendInterceptor frontend) {
+    public static ProxyLoginSession open(String username, FrontendInterceptor frontend) {
         Objects.requireNonNull(frontend, "frontend");
 
-        ProxyLoginSession session = new ProxyLoginSession(playerUUID);
+        ProxyLoginSession session = new ProxyLoginSession(key(username));
         session.frontendBridge = frontend;
 
-        // putIfAbsent guards against the (unlikely) duplicate-UUID edge case
-        ProxyLoginSession existing = sessions.putIfAbsent(playerUUID, session);
+        // putIfAbsent guards against the (unlikely) duplicate-name edge case
+        ProxyLoginSession existing = sessions.putIfAbsent(session.key, session);
         if (existing != null) {
             // Session already existed — reuse it and just attach the frontend
             existing.frontendBridge = frontend;
@@ -65,11 +70,10 @@ public class ProxyLoginSession {
      * @return the session, or null if the frontend has not registered one yet
      *         (caller must handle this case explicitly)
      */
-    public static ProxyLoginSession link(UUID playerUUID, BackendInterceptor backend) {
-        Objects.requireNonNull(playerUUID, "playerUUID");
+    public static ProxyLoginSession link(String username, BackendInterceptor backend) {
         Objects.requireNonNull(backend, "backend");
 
-        ProxyLoginSession session = sessions.get(playerUUID);
+        ProxyLoginSession session = sessions.get(key(username));
         if (session == null) {
             return null;
         }
@@ -129,7 +133,7 @@ public class ProxyLoginSession {
      * Removes this session from the registry. Safe to call from any thread.
      */
     public void close() {
-        sessions.remove(this.playerUUID, this);
+        sessions.remove(this.key, this);
         outstandingLoginPluginMessageIds.clear();
         this.backendBridge = null;
         this.frontendBridge = null;

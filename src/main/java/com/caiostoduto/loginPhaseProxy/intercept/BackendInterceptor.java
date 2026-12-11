@@ -1,6 +1,8 @@
 package com.caiostoduto.loginPhaseProxy.intercept;
 
 import com.caiostoduto.loginPhaseProxy.utils.ProxyLoginSession;
+import com.velocitypowered.proxy.connection.MinecraftConnection;
+import com.velocitypowered.proxy.connection.backend.VelocityServerConnection;
 import com.velocitypowered.proxy.protocol.packet.*;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -8,7 +10,6 @@ import io.netty.channel.ChannelPromise;
 import io.netty.util.ReferenceCountUtil;
 
 import java.nio.channels.ClosedChannelException;
-import java.util.UUID;
 
 import static com.caiostoduto.loginPhaseProxy.Constants.logger;
 import static com.caiostoduto.loginPhaseProxy.protocol.LoginPluginOwnership.isAmbassadorOwned;
@@ -57,8 +58,9 @@ public class BackendInterceptor extends ChannelDuplexHandler {
                     break; // Continue packet in pipeline
                 }
 
-                if (session == null || session.frontendBridge == null) {
-                    logger.warn("[B][S->V][pass] LoginPluginMessage id={} channel={} reason=no-frontend-session",
+                FrontendInterceptor frontend = session == null ? null : session.frontendBridge;
+                if (frontend == null || !frontend.acceptsLoginPluginMessages()) {
+                    logger.debug("[B][S->V][pass] LoginPluginMessage id={} channel={} reason=client-not-in-login",
                             packet.getId(), packet.getChannel());
                     break; // Continue packet in pipeline
                 }
@@ -67,7 +69,7 @@ public class BackendInterceptor extends ChannelDuplexHandler {
                 session.trackLoginPluginMessage(packet);
                 logger.debug("[B][S->F][relay] LoginPluginMessage id={} channel={}",
                         packet.getId(), packet.getChannel());
-                session.frontendBridge.writeLoginPluginMessage(packet);
+                frontend.writeLoginPluginMessage(packet);
                 ReferenceCountUtil.release(msg); // Release the original
                 return; // Drop packet
             }
@@ -152,7 +154,10 @@ public class BackendInterceptor extends ChannelDuplexHandler {
     private void completeBackendLogin(ChannelHandlerContext ctx) {
         ProxyLoginSession currentSession = session;
 
-        if (currentSession == null || currentSession.frontendBridge == null) {
+        if (currentSession == null) {
+            // A server switch, or a login no frontend held: nothing waits on this backend.
+            logger.debug("[B][S->V][complete] backend login complete without a held frontend login");
+        } else if (currentSession.frontendBridge == null) {
             logger.warn("[B][S->V][complete] backend login complete, but frontend session is missing; cannot flush");
         } else {
             if (currentSession.hasOutstandingLoginPluginMessageIds()) {
@@ -178,13 +183,20 @@ public class BackendInterceptor extends ChannelDuplexHandler {
      * Looks up the session created by FrontendInterceptor and links this backend to it.
      */
     private void linkProxyLoginSession(ServerLoginPacket loginPacket) {
-        UUID playerUUID = loginPacket.getHolderUuid();
-        session = ProxyLoginSession.link(playerUUID, this);
+        String username = ctx.pipeline().get(MinecraftConnection.class) instanceof MinecraftConnection connection
+                && connection.getAssociation() instanceof VelocityServerConnection server
+                ? server.getPlayer().getUsername()
+                : loginPacket.getUsername();
+        session = ProxyLoginSession.link(username, this);
 
         if (session == null) {
-            logger.warn("[B][V->S][link] no frontend session found for uuid={}", playerUUID);
-        } else {
-            logger.debug("[B][V->S][link] linked backend session uuid={}", playerUUID);
+            logger.debug("[B][V->S][link] no frontend session for username={}; its login queries go to Velocity", username);
+            return;
+        }
+        logger.debug("[B][V->S][link] linked backend session username={}", username);
+        FrontendInterceptor frontend = session.frontendBridge;
+        if (frontend != null) {
+            frontend.backendLinked();
         }
     }
 }

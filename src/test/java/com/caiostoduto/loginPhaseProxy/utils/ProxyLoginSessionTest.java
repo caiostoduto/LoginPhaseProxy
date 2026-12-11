@@ -24,12 +24,12 @@ class ProxyLoginSessionTest {
 
     @Test
     void linkReturnsNullWhenFrontendSessionWasNotOpened() {
-        assertNull(ProxyLoginSession.link(UUID.randomUUID(), new BackendInterceptor()));
+        assertNull(ProxyLoginSession.link(UUID.randomUUID().toString(), new BackendInterceptor()));
     }
 
     @Test
     void openAndLinkConnectFrontendAndBackendBridges() {
-        UUID playerUuid = UUID.randomUUID();
+        String playerUuid = UUID.randomUUID().toString();
         FrontendInterceptor frontend = new FrontendInterceptor();
         BackendInterceptor backend = new BackendInterceptor();
 
@@ -44,7 +44,7 @@ class ProxyLoginSessionTest {
 
     @Test
     void repeatedOpenReusesSessionAndReplacesFrontendBridge() {
-        UUID playerUuid = UUID.randomUUID();
+        String playerUuid = UUID.randomUUID().toString();
         FrontendInterceptor firstFrontend = new FrontendInterceptor();
         FrontendInterceptor secondFrontend = new FrontendInterceptor();
 
@@ -57,7 +57,7 @@ class ProxyLoginSessionTest {
 
     @Test
     void tracksAndConsumesOutstandingLoginPluginMessageIds() {
-        session = ProxyLoginSession.open(UUID.randomUUID(), new FrontendInterceptor());
+        session = ProxyLoginSession.open(UUID.randomUUID().toString(), new FrontendInterceptor());
 
         session.trackLoginPluginMessageId(10);
         session.trackLoginPluginMessageId(11);
@@ -72,7 +72,7 @@ class ProxyLoginSessionTest {
 
     @Test
     void closeClearsSessionStateAndRemovesRegistryEntry() {
-        UUID playerUuid = UUID.randomUUID();
+        String playerUuid = UUID.randomUUID().toString();
         session = ProxyLoginSession.open(playerUuid, new FrontendInterceptor());
         ProxyLoginSession.link(playerUuid, new BackendInterceptor());
         session.trackLoginPluginMessageId(20);
