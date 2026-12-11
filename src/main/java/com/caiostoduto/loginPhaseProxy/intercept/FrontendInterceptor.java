@@ -5,6 +5,8 @@ import com.velocitypowered.proxy.protocol.packet.LoginPluginMessagePacket;
 import com.velocitypowered.proxy.protocol.packet.LoginPluginResponsePacket;
 import com.velocitypowered.proxy.protocol.packet.ServerLoginSuccessPacket;
 import com.velocitypowered.proxy.protocol.packet.SetCompressionPacket;
+import com.velocitypowered.proxy.connection.MinecraftConnection;
+import com.velocitypowered.proxy.protocol.StateRegistry;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -22,6 +24,11 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
 
     private ProxyLoginSession session;
     private ChannelHandlerContext ctx;
+    /**
+     * Ambassador holds this Forge client's login success itself, until the backend's Forge handshake ends. The
+     * client stays in its login phase meanwhile, so other backend login queries go out beside Ambassador's own.
+     */
+    private volatile boolean ambassadorLogin;
 
     // -------------------------------------------------------------------------
     // Handler lifecycle
@@ -58,6 +65,8 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
         }
         if (msg instanceof ServerLoginSuccessPacket packet && loginGate.early()) {
             if (isAmbassadorLoginOwner(ctx)) {
+                openSession(packet);
+                ambassadorLogin = true;
                 logger.debug("[F][V->C][pass] ServerLoginSuccessPacket uuid={} owner=ambassador", packet.getUuid());
             } else {
                 openSession(packet);
@@ -76,6 +85,16 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
     // [C -> V]  the client's login packets, read by ClientLoginDecoder
     // -------------------------------------------------------------------------
 
+    /** Under Ambassador, Velocity's decoder reads the client's answers; the ones to relayed queries go to the backend. */
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        if (ambassadorLogin && msg instanceof LoginPluginResponsePacket response && clientLoginPluginResponse(response)) {
+            ReferenceCountUtil.release(response);
+            return;
+        }
+        super.channelRead(ctx, msg);
+    }
+
     /**
      * @return true when the client's LoginAcknowledged was consumed because Velocity already got one
      */
@@ -83,16 +102,21 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
         return loginGate.acknowledged();
     }
 
-    /** Relays the client's answer to a backend login query. */
-    void clientLoginPluginResponse(LoginPluginResponsePacket packet) {
+    /**
+     * Relays the client's answer to a backend login query.
+     *
+     * @return true when the answer was to a relayed query and went to the backend
+     */
+    boolean clientLoginPluginResponse(LoginPluginResponsePacket packet) {
         ProxyLoginSession current = session;
         BackendInterceptor backend = current == null ? null : current.backendBridge;
         if (backend == null || !current.isBackendLinked() || !current.consumeLoginPluginResponse(packet)) {
-            logger.debug("[F][C->V][drop] LoginPluginResponse id={} reason=untracked", packet.getId());
-            return;
+            logger.debug("[F][C->V][untracked] LoginPluginResponse id={}", packet.getId());
+            return false;
         }
         logger.debug("[F][C->B][relay] LoginPluginResponse id={} success={}", packet.getId(), packet.isSuccess());
         backend.writeLoginPluginResponse(packet);
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -103,7 +127,7 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
      * True while backend login queries can still reach the client. Safe from any thread.
      */
     public boolean acceptsLoginPluginMessages() {
-        return loginGate.holding();
+        return loginGate.holding() || ambassadorLogin;
     }
 
     /**
@@ -119,9 +143,18 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
      * Sends the held login success to the client now that the backend finished its login.
      */
     public void backendLoginComplete() {
-        if (ctx != null) {
-            ctx.executor().execute(loginGate::release);
+        if (ctx == null) {
+            return;
         }
+        ctx.executor().execute(() -> {
+            if (ambassadorLogin) {
+                // Ambassador sends the login success itself once the backend's Forge handshake is done.
+                ambassadorLogin = false;
+                removeSelf();
+            } else {
+                loginGate.release();
+            }
+        });
     }
 
     /**
@@ -151,7 +184,7 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
                 return;
             }
 
-            if (!loginGate.holding()) {
+            if (!loginGate.holding() && !(ambassadorLogin && clientInLogin())) {
                 refuse(copiedPacket);
                 return;
             }
@@ -204,6 +237,12 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
             backend.writeLoginPluginResponse(new LoginPluginResponsePacket(packet.getId(), false, Unpooled.EMPTY_BUFFER));
         }
         ReferenceCountUtil.release(packet);
+    }
+
+    /** Ambassador keeps the connection in its LOGIN state while it holds the login success. */
+    private boolean clientInLogin() {
+        MinecraftConnection connection = ctx.pipeline().get(MinecraftConnection.class);
+        return connection != null && connection.getState() == StateRegistry.LOGIN;
     }
 
     private boolean isAmbassadorLoginOwner(ChannelHandlerContext ctx) {

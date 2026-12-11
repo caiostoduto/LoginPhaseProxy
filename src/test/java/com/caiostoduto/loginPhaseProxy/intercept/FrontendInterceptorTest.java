@@ -29,10 +29,12 @@ import com.velocitypowered.proxy.protocol.packet.config.FinishedUpdatePacket;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.ReferenceCountUtil;
 import net.kyori.adventure.text.Component;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -329,6 +331,41 @@ class FrontendInterceptorTest {
 
         next.loggedIn();
         assertNull(next.channel.pipeline().get(BackendInterceptor.class));
+    }
+
+    @Test
+    void relaysQueriesBesideAmbassadorWhileItHoldsAForgeLogin() {
+        // Ambassador's handler holds a Forge client's login success itself and keeps the connection in LOGIN.
+        channel.pipeline().addBefore("loginphaseproxy", "ambassador-server-success-listener", new ChannelDuplexHandler());
+        ServerLoginSuccessPacket success = new ServerLoginSuccessPacket();
+        success.setUuid(UUID.randomUUID());
+        success.setUsername(username);
+        success.setProperties(List.of());
+        channel.writeAndFlush(success);
+        assertEquals(0x02, nextPacketId());
+        channel.runPendingTasks();
+        assertEquals(List.of(), velocityReads, "Velocity is told nothing; Ambassador drives the login");
+        Backend backend = new Backend();
+
+        backend.query(0, "fml:loginwrapper", QUERY);
+        assertInstanceOf(LoginPluginMessagePacket.class, backend.velocityReads.getFirst(), "Ambassador's own queries go to Ambassador");
+        assertNull(channel.readOutbound());
+
+        backend.query(7, "automodpack:connect", QUERY);
+        assertEquals(0x04, nextPacketId());
+        channel.writeInbound(answer(7, ANSWER));
+        LoginPluginResponsePacket answer = backend.answer();
+        assertEquals(7, answer.getId());
+        assertArrayEquals(ANSWER, ByteBufUtil.getBytes(answer.content()));
+        answer.release();
+
+        channel.writeInbound(answer(0, ANSWER));
+        assertInstanceOf(LoginPluginResponsePacket.class, velocityReads.getFirst(), "answers to Ambassador's queries stay with Ambassador");
+        ReferenceCountUtil.release(velocityReads.getFirst());
+
+        backend.loggedIn();
+        assertNull(channel.pipeline().get(FrontendInterceptor.class));
+        assertNull(backend.channel.pipeline().get(BackendInterceptor.class));
     }
 
     private static ByteBuf answer(int id, byte[] data) {
