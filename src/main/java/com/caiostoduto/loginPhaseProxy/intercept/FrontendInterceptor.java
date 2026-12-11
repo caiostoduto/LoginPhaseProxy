@@ -1,6 +1,5 @@
 package com.caiostoduto.loginPhaseProxy.intercept;
 
-import com.caiostoduto.loginPhaseProxy.utils.ProxyLoginSession;
 import com.velocitypowered.proxy.protocol.packet.LoginPluginMessagePacket;
 import com.velocitypowered.proxy.protocol.packet.LoginPluginResponsePacket;
 import com.velocitypowered.proxy.protocol.packet.ServerLoginSuccessPacket;
@@ -22,12 +21,10 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
 
     private final FrontendLoginGate loginGate = new FrontendLoginGate(this);
 
-    private ProxyLoginSession session;
     private ChannelHandlerContext ctx;
-    /**
-     * Ambassador holds this Forge client's login success itself, until the backend's Forge handshake ends. The
-     * client stays in its login phase meanwhile, so other backend login queries go out beside Ambassador's own.
-     */
+    private volatile boolean open;
+    private volatile BackendInterceptor backend;
+    // Ambassador holds a Forge client's login success until the backend's Forge handshake ends; other backend queries go out beside its own.
     private volatile boolean ambassadorLogin;
 
     // -------------------------------------------------------------------------
@@ -64,12 +61,11 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
             loginGate.compression(packet.getThreshold());
         }
         if (msg instanceof ServerLoginSuccessPacket packet && loginGate.early()) {
+            open = true;
             if (isAmbassadorLoginOwner(ctx)) {
-                openSession(packet);
                 ambassadorLogin = true;
                 logger.debug("[F][V->C][pass] ServerLoginSuccessPacket uuid={} owner=ambassador", packet.getUuid());
             } else {
-                openSession(packet);
                 logger.debug("[F][V->C][hold] ServerLoginSuccessPacket uuid={}", packet.getUuid());
                 loginGate.hold(packet, promise);
                 return;
@@ -95,9 +91,6 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
         super.channelRead(ctx, msg);
     }
 
-    /**
-     * @return true when the client's LoginAcknowledged was consumed because Velocity already got one
-     */
     boolean clientAcknowledged() {
         return loginGate.acknowledged();
     }
@@ -108,26 +101,42 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
      * @return true when the answer was to a relayed query and went to the backend
      */
     boolean clientLoginPluginResponse(LoginPluginResponsePacket packet) {
-        ProxyLoginSession current = session;
-        BackendInterceptor backend = current == null ? null : current.backendBridge;
-        if (backend == null || !current.isBackendLinked() || !current.consumeLoginPluginResponse(packet)) {
+        BackendInterceptor current = backend;
+        if (current == null || !current.consumeLoginPluginMessageId(packet.getId())) {
             logger.debug("[F][C->V][untracked] LoginPluginResponse id={}", packet.getId());
             return false;
         }
         logger.debug("[F][C->B][relay] LoginPluginResponse id={} success={}", packet.getId(), packet.isSuccess());
-        backend.writeLoginPluginResponse(packet);
+        current.writeLoginPluginResponse(packet);
         return true;
     }
 
-    // -------------------------------------------------------------------------
-    // Public API used by BackendInterceptor
-    // -------------------------------------------------------------------------
 
-    /**
-     * True while backend login queries can still reach the client. Safe from any thread.
-     */
+    // Safe from any thread.
     public boolean acceptsLoginPluginMessages() {
-        return loginGate.holding() || ambassadorLogin;
+        return open && (loginGate.holding() || ambassadorLogin);
+    }
+
+    // False when Velocity has not sent this login's success yet, or the client left.
+    boolean link(BackendInterceptor backend) {
+        if (!open) {
+            return false;
+        }
+        this.backend = backend;
+        backendLinked();
+        return true;
+    }
+
+    /** The backend login completed, so the client's answers go to Velocity again. */
+    void unlink(BackendInterceptor backend) {
+        if (this.backend == backend) {
+            this.backend = null;
+        }
+    }
+
+    // Safe from any thread.
+    boolean open() {
+        return open;
     }
 
     /**
@@ -209,32 +218,20 @@ public class FrontendInterceptor extends ChannelDuplexHandler {
     // -------------------------------------------------------------------------
 
     /**
-     * Cleans up session state and releases any buffered packets. Safe to call more than once.
+     * Unlinks the backend login and releases any buffered packets. Safe to call more than once.
      */
     private void cleanup() {
-        if (session != null) {
-            session.close();
-            session = null;
-        }
-
+        open = false;
+        backend = null;
         loginGate.cleanup();
-    }
-
-    /**
-     * Registers this login in ProxyLoginSession so the BackendInterceptor of the player's backend login finds it.
-     */
-    private void openSession(ServerLoginSuccessPacket packet) {
-        session = ProxyLoginSession.open(packet.getUsername(), this);
-        logger.debug("[F][session] opened frontend session username={}", packet.getUsername());
     }
 
     private void refuse(LoginPluginMessagePacket packet) {
         logger.debug("[F][B->C][refuse] LoginPluginMessage id={} channel={} reason=client-left-login",
                 packet.getId(), packet.getChannel());
-        ProxyLoginSession current = session;
-        BackendInterceptor backend = current == null ? null : current.backendBridge;
-        if (backend != null && current.consumeLoginPluginMessageId(packet.getId())) {
-            backend.writeLoginPluginResponse(new LoginPluginResponsePacket(packet.getId(), false, Unpooled.EMPTY_BUFFER));
+        BackendInterceptor current = backend;
+        if (current != null && current.consumeLoginPluginMessageId(packet.getId())) {
+            current.writeLoginPluginResponse(new LoginPluginResponsePacket(packet.getId(), false, Unpooled.EMPTY_BUFFER));
         }
         ReferenceCountUtil.release(packet);
     }
